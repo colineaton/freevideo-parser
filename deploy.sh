@@ -15,13 +15,13 @@ echo "启动解析服务..."
 docker compose up -d --build
 
 echo "等待服务启动..."
-sleep 5
+sleep 10
 
-if curl -s http://localhost:8080/ > /dev/null 2>&1; then
+if curl -s http://localhost:8080/health > /dev/null 2>&1; then
     echo "解析服务已启动"
     echo ""
-    echo "接口地址: http://localhost:8080/?url="
-    echo "测试: http://localhost:8080/?url=https://v.qq.com/x/cover/mzc00200fca7946/q4101tkrmk8.html"
+    echo "接口地址: http://localhost:8080/parse?url=视频链接"
+    echo "测试: curl 'http://localhost:8080/parse?url=https://v.qq.com/x/cover/mzc00200fca7946/q4101tkrmk8.html'"
     echo ""
     echo "将接口地址填入 FreeVideo 网站的「自定义接口」中即可使用"
 else
