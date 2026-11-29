@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: freevideo-parser
+    env: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: TZ
+        value: Asia/Shanghai
