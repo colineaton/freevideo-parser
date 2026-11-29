@@ -1,12 +1,10 @@
-FROM nginx:alpine
+FROM python:3.11-slim
 
-# 复制配置
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+WORKDIR /app
 
-# 健康检查
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost/health || exit 1
+# 复制服务器脚本
+COPY server.py /app/server.py
 
-EXPOSE 80
+EXPOSE 8080
 
-CMD ["nginx", "-g", "daemon off;"]
+CMD ["python", "server.py"]
