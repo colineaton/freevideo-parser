@@ -1,14 +1,12 @@
-FROM linshengmu/videoparse:latest
+FROM nginx:alpine
 
-# 或者从源码构建（备用）
-# FROM golang:1.21-alpine AS builder
-# WORKDIR /app
-# COPY . .
-# RUN go build -o videoparse .
+# 复制配置
+COPY nginx.conf /etc/nginx/conf.d/default.conf
 
-EXPOSE 8080
-
+# 健康检查
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost:8080/ || exit 1
+    CMD wget --no-verbose --tries=1 --spider http://localhost/health || exit 1
 
-CMD ["./videoparse"]
+EXPOSE 80
+
+CMD ["nginx", "-g", "daemon off;"]
