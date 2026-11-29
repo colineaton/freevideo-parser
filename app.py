@@ -26,30 +26,64 @@ class BaseParser:
         raise NotImplementedError
 
 class TencentParser(BaseParser):
-    """腾讯视频解析"""
+    """腾讯视频解析 - 多API尝试"""
     def parse(self, url):
         try:
             # Extract vid from URL
             vid_match = re.search(r'/(\w{11})\.html', url) or re.search(r'vid=(\w+)', url) or re.search(r'cover/[^/]+/(\w+)', url)
             if not vid_match:
+                print(f"Tencent: Could not extract vid from {url}")
                 return None
             vid = vid_match.group(1)
+            print(f"Tencent: Extracted vid={vid}")
             
-            # Tencent video info API
-            api_url = f"https://vv.video.qq.com/getinfo?vids={vid}&platform=101001&charge=0&otype=json"
-            resp = self.session.get(api_url, timeout=10)
-            data = resp.text
+            # Try multiple API endpoints
+            api_urls = [
+                f"https://vv.video.qq.com/getinfo?vids={vid}&platform=101001&charge=0&otype=json",
+                f"https://vv.video.qq.com/getinfo?vids={vid}&platform=10901&charge=0&otype=json",
+                f"https://h5vv.video.qq.com/getinfo?vids={vid}&platform=10901&charge=0&otype=json",
+            ]
             
-            # Extract video URL from response
-            if 'mp4' in data or 'm3u8' in data:
-                # Try to find m3u8 or mp4 URL
-                m3u8_match = re.search(r'"m3u8":\s*"([^"]+)"', data)
+            for api_url in api_urls:
+                try:
+                    resp = self.session.get(api_url, timeout=10)
+                    data = resp.text
+                    print(f"Tencent: API response length={len(data)}")
+                    
+                    # Try to find m3u8 or mp4 URL
+                    patterns = [
+                        r'"m3u8":\s*"([^"]+)"',
+                        r'"url":\s*"([^"]+\.mp4[^"]*)"',
+                        r'"url":\s*"([^"]+\.m3u8[^"]*)"',
+                        r'fuip=([^&"\s]+)',
+                    ]
+                    
+                    for pattern in patterns:
+                        match = re.search(pattern, data)
+                        if match:
+                            result = match.group(1).replace('\\/', '/')
+                            if result.startswith('http'):
+                                print(f"Tencent: Found URL via {pattern}")
+                                return result
+                except Exception as e:
+                    print(f"Tencent: API {api_url} failed: {e}")
+                    continue
+            
+            # Try page scraping as fallback
+            try:
+                page_resp = self.session.get(url, timeout=10)
+                page_text = page_resp.text
+                
+                # Look for video URL in page
+                m3u8_match = re.search(r'"m3u8":\s*"([^"]+)"', page_text)
                 if m3u8_match:
                     return m3u8_match.group(1).replace('\\/', '/')
                 
-                mp4_match = re.search(r'"url":\s*"([^"]+\.mp4[^"]*)"', data)
+                mp4_match = re.search(r'"url":\s*"([^"]+\.mp4[^"]*)"', page_text)
                 if mp4_match:
                     return mp4_match.group(1).replace('\\/', '/')
+            except Exception as e:
+                print(f"Tencent: Page scrape failed: {e}")
             
             return None
         except Exception as e:
