@@ -1,281 +1,262 @@
+# -*- coding: utf-8 -*-
 """
-FreeVideo Parser Backend v4.0
-Real video parsing service for VIP videos from major platforms
+FreeVideo Parser Backend
+========================
+给定视频播放页链接，服务端批量探测一批公共解析接口，并跟踪 iframe 包装层，
+判断每个接口当前是否还能正常工作。
+
+端点：
+  GET /                 服务信息
+  GET /health           健康检查
+  GET /parsers          候选接口列表
+  GET /test?url=...     批量探测（前端「自动搜索可用接口」调用这个）
+  GET /redirect?url=... 302 跳到第一个可用接口
+  GET /play?url=...     返回可直接嵌入 iframe 的播放页
+
+结果状态：
+  ok      已确认可用（页面内含 m3u8 / mp4 / video / MacPlayer 等播放源标记）
+  unknown 连得上但无法确认（包装层过深 / 页面过空）
+  error   明确不可用（错误文案、HTTP 错误、超时、证书问题）
 """
 import os
 import re
-import json
+import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote, urljoin
+
 import requests
-from flask import Flask, request, jsonify, redirect, Response
-from urllib.parse import urlparse, parse_qs, quote
+from flask import Flask, request, jsonify, redirect
 
 app = Flask(__name__)
 
-class BaseParser:
-    def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        })
-    
-    def parse(self, url):
-        raise NotImplementedError
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
 
-class TencentParser(BaseParser):
-    def parse(self, url):
-        try:
-            vid_match = re.search(r'/(\w{11})\.html', url) or re.search(r'vid=(\w+)', url) or re.search(r'cover/[^/]+/(\w+)', url)
-            if not vid_match:
-                return None
-            vid = vid_match.group(1)
-            
-            # Try getvinfo
-            api_url = f"https://vv.video.qq.com/getvinfo?vids={vid}&platform=101001&charge=0&otype=json"
-            resp = self.session.get(api_url, timeout=10)
-            data = resp.text
-            
-            if data.startswith('QZOutputJson='):
-                data = data[len('QZOutputJson='):]
-            if data.endswith(';'):
-                data = data[:-1]
-            
-            try:
-                import json as json_mod
-                json_data = json_mod.loads(data)
-                vi = json_data.get('vl', {}).get('vi', [{}])[0]
-                if 'ul' in vi and 'ui' in vi['ul']:
-                    for ui in vi['ul']['ui']:
-                        if 'url' in ui and ui['url'].startswith('http'):
-                            fn = vi.get('fn', '')
-                            if fn:
-                                return ui['url'] + fn
-                            return ui['url']
-            except:
-                pass
-            
-            return None
-        except Exception as e:
-            print(f"Tencent error: {e}")
-            return None
+# 候选公共解析接口（可自由增删）
+CANDIDATES = [
+    {"name": "接口A", "url": "https://jx.xmflv.com/?url="},
+    {"name": "接口B", "url": "https://jx.aidouer.net/?url="},
+    {"name": "接口C", "url": "https://jx.m3u8.tv/?url="},
+    {"name": "接口D", "url": "https://jx.parwix.com:4433/player/?url="},
+    {"name": "接口E", "url": "https://www.8090g.cn/jiexi/?url="},
+    {"name": "接口F", "url": "https://jx.61la.com/?url="},
+    {"name": "接口G", "url": "https://jx.m3u8.pw/?url="},
+    {"name": "接口H", "url": "https://jx.yparse.com/?url="},
+    {"name": "接口I", "url": "https://api-api.789jiexi.net/jiexi.php?url="},
+]
 
-class IqiyiParser(BaseParser):
-    def parse(self, url):
-        try:
-            resp = self.session.get(url, timeout=10)
-            text = resp.text
-            
-            # Try to find m3u8 in page
-            patterns = [
-                r'"m3u8":\s*"([^"]+)"',
-                r'"mp4":\s*"([^"]+)"',
-                r'videoUrl["']?\s*[:=]\s*["']([^"']+)["']',
-            ]
-            for pattern in patterns:
-                match = re.search(pattern, text)
-                if match:
-                    result = match.group(1).replace('\\/', '/')
-                    if result.startswith('http'):
-                        return result
-            return None
-        except Exception as e:
-            print(f"Iqiyi error: {e}")
-            return None
+ERROR_MARKERS = [
+    "江湖路远", "后会无期", "解析失败", "切换线路", "视频不存在",
+    "无法播放", "链接错误", "解析错误", "请刷新", "not found",
+]
+MEDIA_RE = re.compile(r"\.m3u8|\.mp4|<video|player_aaaa|MacPlayer|dplayer", re.I)
+IFRAME_RE = re.compile(r"<iframe[^>]*src=[\"']([^\"']+)[\"']", re.I)
 
-class YoukuParser(BaseParser):
-    def parse(self, url):
-        try:
-            vid_match = re.search(r'id_(\w+)\.html', url)
-            if not vid_match:
-                return None
-            vid = vid_match.group(1)
-            
-            api_url = f"https://ups.youku.com/ups/get.json?vid={vid}&ccode=0502&client_ip=192.168.1.1&utid=test&client_ts=1234567890"
-            resp = self.session.get(api_url, timeout=10)
-            data = resp.json()
-            
-            if 'data' in data and 'stream' in data['data']:
-                streams = data['data']['stream']
-                for stream in streams:
-                    if 'm3u8_url' in stream:
-                        return stream['m3u8_url']
-                    if 'url' in stream:
-                        return stream['url']
-            return None
-        except Exception as e:
-            print(f"Youku error: {e}")
-            return None
+MAX_DEPTH = 3
+CACHE_TTL = 600
+_cache = {}
+_cache_lock = threading.Lock()
 
-class BilibiliParser(BaseParser):
-    def parse(self, url):
-        try:
-            bvid_match = re.search(r'/video/(BV\w+)', url)
-            if not bvid_match:
-                return None
-            bvid = bvid_match.group(1)
-            
-            api_url = f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
-            resp = self.session.get(api_url, timeout=10)
-            data = resp.json()
-            
-            if data.get('code') == 0:
-                cid = data['data']['cid']
-                play_url = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnval=16"
-                play_resp = self.session.get(play_url, timeout=10)
-                play_data = play_resp.json()
-                
-                if play_data.get('code') == 0 and 'data' in play_data:
-                    if 'dash' in play_data['data'] and 'video' in play_data['data']['dash']:
-                        return play_data['data']['dash']['video'][0]['baseUrl']
-                    if 'durl' in play_data['data']:
-                        return play_data['data']['durl'][0]['url']
-            return None
-        except Exception as e:
-            print(f"Bilibili error: {e}")
-            return None
 
-class MgtvParser(BaseParser):
-    def parse(self, url):
-        try:
-            vid_match = re.search(r'/b/(\d+)\.html', url)
-            if not vid_match:
-                return None
-            vid = vid_match.group(1)
-            
-            api_url = f"https://pcweb.api.mgtv.com/player/info?video_id={vid}"
-            resp = self.session.get(api_url, timeout=10)
-            data = resp.json()
-            
-            if data.get('code') == 200 and 'data' in data:
-                if 'stream' in data['data']:
-                    streams = data['data']['stream']
-                    for stream in streams:
-                        if 'url' in stream:
-                            return stream['url']
-            return None
-        except Exception as e:
-            print(f"Mgtv error: {e}")
-            return None
+def fetch(url, referer, timeout=6):
+    resp = requests.get(
+        url,
+        timeout=timeout,
+        allow_redirects=True,
+        headers={
+            "User-Agent": UA,
+            "Referer": referer,
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        },
+    )
+    return resp.status_code, resp.text[:8000]
 
-PARSERS = {
-    'qq': TencentParser,
-    'iqiyi': IqiyiParser,
-    'youku': YoukuParser,
-    'bilibili': BilibiliParser,
-    'mgtv': MgtvParser,
-}
 
-def detect_platform(url):
-    domain = urlparse(url).netloc.lower()
-    if 'qq.com' in domain:
-        return 'qq'
-    elif 'iqiyi.com' in domain or 'qiyi.com' in domain:
-        return 'iqiyi'
-    elif 'youku.com' in domain:
-        return 'youku'
-    elif 'bilibili.com' in domain or 'b23.tv' in domain:
-        return 'bilibili'
-    elif 'mgtv.com' in domain or 'hunantv.com' in domain:
-        return 'mgtv'
-    return None
+def evaluate(url, referer, depth=0, seen=None):
+    """返回 (state, detail)。state: ok / unknown / error"""
+    seen = seen if seen is not None else set()
+    if url in seen:
+        return "unknown", "包装层循环"
+    if depth > MAX_DEPTH:
+        return "unknown", "包装层过深"
+    seen.add(url)
 
-@app.route('/')
+    try:
+        status, body = fetch(url, referer)
+    except requests.exceptions.SSLError:
+        return "error", "证书错误"
+    except requests.exceptions.Timeout:
+        return "error", "连接超时"
+    except requests.RequestException:
+        return "error", "无法连接"
+
+    if status >= 400:
+        return "error", "HTTP %d" % status
+
+    low = body.lower()
+    for marker in ERROR_MARKERS:
+        if marker.lower() in low:
+            return "error", "返回错误页"
+
+    if MEDIA_RE.search(body):
+        return "ok", "含播放源"
+
+    match = IFRAME_RE.search(body)
+    if match:
+        child = urljoin(url, match.group(1))
+        sub_state, sub_detail = evaluate(child, referer, depth + 1, seen)
+        if sub_state == "ok":
+            return "ok", "包装层内含播放源"
+        if sub_state == "error":
+            return "error", "内层" + sub_detail
+        return "unknown", sub_detail
+
+    if len(body) < 400:
+        return "unknown", "页面过空"
+    return "unknown", "无法确认"
+
+
+def probe_one(parser, video_url):
+    target = parser["url"] + quote(video_url, safe="")
+    started = time.time()
+    state, detail = evaluate(target, video_url)
+    return {
+        "name": parser["name"],
+        "url": parser["url"],
+        "target": target,
+        "state": state,
+        "ok": state == "ok",
+        "ms": int((time.time() - started) * 1000),
+        "reason": detail,
+    }
+
+
+def probe_all(video_url):
+    with ThreadPoolExecutor(max_workers=len(CANDIDATES)) as pool:
+        results = list(pool.map(lambda p: probe_one(p, video_url), CANDIDATES))
+    weight = {"ok": 0, "unknown": 1, "error": 2}
+    results.sort(key=lambda r: (weight[r["state"]], r["ms"]))
+    return results
+
+
+def probe_cached(video_url, force=False):
+    now = time.time()
+    with _cache_lock:
+        hit = _cache.get(video_url)
+        if hit and not force and now - hit[0] < CACHE_TTL:
+            return hit[1], True
+    results = probe_all(video_url)
+    with _cache_lock:
+        _cache[video_url] = (now, results)
+    return results, False
+
+
+@app.after_request
+def add_cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return resp
+
+
+@app.route("/", methods=["GET"])
 def index():
     return jsonify({
         "status": "ok",
-        "message": "FreeVideo Parser Backend",
-        "version": "4.0.0",
-        "supported_platforms": list(PARSERS.keys()),
-        "usage": "GET /parse?url=视频链接 或 GET /redirect?url=视频链接"
+        "service": "freevideo-parser",
+        "version": "5.0.0",
+        "endpoints": {
+            "test": "/test?url=视频链接",
+            "redirect": "/redirect?url=视频链接",
+            "play": "/play?url=视频链接",
+        },
+        "candidates": len(CANDIDATES),
     })
 
-@app.route('/health')
+
+@app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "freevideo-parser"})
+    return jsonify({"status": "ok"})
 
-@app.route('/parse')
-def parse():
-    url = request.args.get('url', '')
-    if not url:
-        return jsonify({"error": "Missing url parameter"}), 400
-    
-    platform = detect_platform(url)
-    if not platform:
-        return jsonify({"error": "Unsupported platform", "url": url}), 400
-    
-    parser_class = PARSERS.get(platform)
-    if not parser_class:
-        return jsonify({"error": "Parser not implemented", "platform": platform}), 501
-    
-    parser = parser_class()
-    video_url = parser.parse(url)
-    
-    if video_url:
-        return jsonify({
-            "status": "success",
-            "platform": platform,
-            "original_url": url,
-            "video_url": video_url
-        })
-    else:
-        return jsonify({
-            "status": "error",
-            "platform": platform,
-            "message": "Failed to parse video URL. Platform API may have changed."
-        }), 500
 
-@app.route('/redirect')
-def redirect_parse():
-    url = request.args.get('url', '')
-    if not url:
-        return jsonify({"error": "Missing url parameter"}), 400
-    
-    platform = detect_platform(url)
-    
-    if platform and platform in PARSERS:
-        try:
-            parser = PARSERS[platform]()
-            video_url = parser.parse(url)
-            if video_url:
-                return redirect(video_url)
-        except Exception as e:
-            print(f"Parse failed: {e}")
-    
-    # All parsers failed
+@app.route("/parsers", methods=["GET"])
+def parsers():
+    return jsonify({"count": len(CANDIDATES), "parsers": CANDIDATES})
+
+
+@app.route("/test", methods=["GET", "OPTIONS"])
+def test_parsers():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    video_url = (request.args.get("url") or "").strip()
+    if not video_url:
+        return jsonify({"error": "缺少 url 参数"}), 400
+
+    force = request.args.get("refresh") == "1"
+    results, cached = probe_cached(video_url, force)
+    summary = {
+        "ok": sum(1 for r in results if r["state"] == "ok"),
+        "unknown": sum(1 for r in results if r["state"] == "unknown"),
+        "error": sum(1 for r in results if r["state"] == "error"),
+    }
     return jsonify({
-        "error": "Failed to parse video URL",
-        "platform": platform,
-        "message": "Platform API may have changed or video is protected"
-    }), 500
+        "cached": cached,
+        "video_url": video_url,
+        "summary": summary,
+        "results": results,
+    })
 
-@app.route('/iframe')
-def iframe_page():
-    url = request.args.get('url', '')
-    if not url:
-        return "Missing url", 400
-    
-    platform = detect_platform(url)
-    video_url = None
-    
-    if platform and platform in PARSERS:
-        try:
-            parser = PARSERS[platform]()
-            video_url = parser.parse(url)
-        except Exception as e:
-            print(f"Parse failed: {e}")
-    
-    if video_url:
-        html = f'''<!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>播放</title>
-<style>body{{margin:0;background:#000;display:flex;justify-content:center;align-items:center;height:100vh;}}
-video{{max-width:100%;max-height:100vh;}}</style></head>
-<body><video controls autoplay src="{video_url}"></video></body></html>'''
-        return html
-    
-    return "Failed to parse video", 500
 
-if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 8080))
-    print(f'Starting server on port {port}')
-    app.run(host='0.0.0.0', port=port, debug=False)
+def _best(video_url):
+    results, _ = probe_cached(video_url)
+    for item in results:
+        if item["state"] == "ok":
+            return item
+    return None
+
+
+@app.route("/redirect", methods=["GET"])
+def redirect_to_parser():
+    video_url = (request.args.get("url") or "").strip()
+    if not video_url:
+        return jsonify({"error": "缺少 url 参数"}), 400
+    best = _best(video_url)
+    if not best:
+        return jsonify({"status": "error", "message": "当前没有确认可用的解析接口"}), 503
+    return redirect(best["target"], code=302)
+
+
+@app.route("/play", methods=["GET"])
+def play_page():
+    video_url = (request.args.get("url") or "").strip()
+    if not video_url:
+        return "<h3>缺少 url 参数</h3>", 400
+    best = _best(video_url)
+    if not best:
+        body = (
+            "<!doctype html><meta charset='utf-8'>"
+            "<body style='background:#0f172a;color:#e2e8f0;font-family:system-ui;"
+            "display:flex;align-items:center;justify-content:center;height:100vh;margin:0'>"
+            "<div style='text-align:center;max-width:420px'>"
+            "<h3 style='color:#f87171'>当前没有确认可用的解析接口</h3>"
+            "<p style='color:#94a3b8;line-height:1.7'>公共解析接口失效比较频繁，"
+            "稍后重试或在站点里换一个接口。</p></div></body>"
+        )
+        return body, 503
+    body = (
+        "<!doctype html><meta charset='utf-8'><title>正在播放</title>"
+        "<style>html,body{margin:0;height:100%;background:#000}"
+        "iframe{width:100%;height:100%;border:0}</style>"
+        "<iframe src='%s' allowfullscreen "
+        "allow='autoplay; fullscreen; encrypted-media; picture-in-picture'></iframe>"
+    ) % best["target"]
+    return body
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8080))
+    print("FreeVideo parser listening on 0.0.0.0:%d" % port, flush=True)
+    app.run(host="0.0.0.0", port=port, threaded=True)
